@@ -307,6 +307,9 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
             except BaseException:
                 client.terminate()
                 raise
+        if self._closed:  # close() / force_close_transport() ran while we were connecting
+            client.terminate()
+            raise InterfaceError(f"Connection is closed (id={id(self)})")
         self._client = client
         return client
 
