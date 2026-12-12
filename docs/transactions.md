@@ -68,6 +68,12 @@ which SQLite may have rolled the transaction back on its own. The next
 `commit()` or `rollback()` settles it: the driver sends the statement and
 treats the server's "no transaction is active" reply as success.
 
+Known limit: `INSERT OR ROLLBACK`, an `ON CONFLICT ROLLBACK` clause and
+`RAISE(ROLLBACK, ...)` in a trigger roll the transaction back when a
+constraint fails. Whether they fire is decided when the statement runs, not by
+its text, so `in_transaction` stays `True` after such an error until the next
+`commit()` or `rollback()`.
+
 ## `commit()` / `rollback()` details
 
 - Calling `commit()` / `rollback()` before any query has run is a silent
@@ -131,8 +137,8 @@ in these cases, where nothing can have been applied:
 
 - a `PRAGMA` that takes an argument but only reads (`PRAGMA table_info(t)`)
   or only changes the session (`PRAGMA foreign_keys = ON`);
-- a read-only `WITH` that mentions `INSERT`, `UPDATE`, `DELETE` or `REPLACE`
-  outside a string, such as a call to `replace()`;
+- a `WITH` in which the statement after the CTEs cannot be found, which
+  SQLite would reject;
 - a `RELEASE` of an inner savepoint, a write after a `SAVEPOINT` opened
   outside a `BEGIN`, and a `commit()` sent while `in_transaction` is `True`
   only because the client cannot tell (see above);

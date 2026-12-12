@@ -31,15 +31,18 @@ Modules:
 | `_module.py` | module-level PEP 249 constants (`apilevel`, `paramstyle`, `sqlite_version_info`) |
 | `_stubs.py` | stdlib `sqlite3` methods with no dqlite counterpart, raising `NotSupportedError` |
 | `_loop.py` | the background loop thread used by the sync adapter |
-| `_sql.py` | statement classification (row-returning, DML verbs, BEGIN rewrite, PRAGMA intercept) |
+| `_sql.py` | statement classification (query or exec path, DML verbs, parameter count, BEGIN rewrite, PRAGMA intercept) |
 | `_busy.py` | `SQLITE_BUSY` retry curve |
 | `exceptions.py` | PEP 249 hierarchy and the client-error to dbapi-error mapping |
 | `types.py`, `row.py` | type objects, constructors, adapters, datetime codecs, `Row` |
 
-Lexical SQL helpers (comment stripping, top-level statement splitting,
-literal blanking, leading keyword) come from `dqliteclient.sql`, which the
-client also uses for its own transaction tracking. `_sql.py` holds only the
-semantic rules the driver adds on top.
+SQL text is read in one place: the lexer in `dqliteclient.sql`, which follows
+SQLite's tokenizer and which the client also uses for its own transaction
+tracking (see "SQL lexer" in the client's `docs/architecture.md`). Each
+statement is tokenized once, in `_sql.classify`, and every rule below is
+applied to that token list; `_sql.py` holds only the rules the driver adds on
+top. `tests/test_sql_differential.py` checks them against the standard
+library's `sqlite3`.
 
 ## Connection lifecycle
 
@@ -97,20 +100,46 @@ semantic rules the driver adds on top.
   `ProgrammingError` before any network round-trip. `CREATE TRIGGER` bodies
   are understood, so their inner `;` do not count.
 - Empty, comment-only, and NUL-containing SQL raise `ProgrammingError`.
-- A `?` count that does not match the parameter count raises
-  `ProgrammingError` client-side.
-- Row-returning statements (`SELECT`, `VALUES`, `PRAGMA`, `EXPLAIN`, a
-  `WITH` whose final statement is one of those, and any DML with
-  `RETURNING`) go through the query path and populate `description` and the
-  row buffer. Everything else goes through the exec path and populates
-  `rowcount` (INSERT/UPDATE/DELETE/REPLACE only, else -1) and `lastrowid`
-  (INSERT/REPLACE only, sticky across other statements).
-- `PRAGMA busy_timeout` is answered locally: the server rejects it, and the
-  driver owns the busy budget.
+- Parameters are counted as SQLite counts them: a `?` takes the next index,
+  `?NNN` is index NNN, so `SELECT ?1, ?1` takes one parameter and `SELECT ?3`
+  takes three. A count that does not match the supplied sequence raises
+  `ProgrammingError` client-side. This check is the only one: the server binds
+  what it is given and leaves the rest `NULL`.
+- Named variables (`:name`, `@name`, `$name`, `#name`, and the same with a
+  number, such as `:1` or `$1`) raise `ProgrammingError` in `execute()` and
+  `executemany()` alike. The paramstyle is `qmark`, and a name sent to the
+  server unbound would be a silent `NULL`.
+- The statement's verb is its leading keyword, or for a `WITH` the verb of the
+  statement after the CTEs, found by structure whatever the white space,
+  quoting or CTE names.
+- **Routing invariant: an uncertain statement goes down the query path, never
+  the exec path.** The exec path is used only when the verb is known never to
+  return rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE` without `RETURNING`;
+  `CREATE`, `DROP`, `ALTER`; transaction control; `VACUUM`, `REINDEX`,
+  `ANALYZE`, `ATTACH`, `DETACH`). Everything else goes down the query path:
+  `SELECT`, `VALUES`, `PRAGMA`, `EXPLAIN`, DML with `RETURNING`, a `WITH`
+  whose verb cannot be found, and any leading text the driver does not
+  recognise. The two mistakes are not symmetric: the server runs a write sent
+  as a query correctly (the reply simply has no columns, and `rowcount` stays
+  -1), but a row-returning statement sent as an exec fails and can leave the
+  database write-locked.
+- The query path populates `description` and the row buffer. The exec path
+  populates `rowcount` (INSERT/UPDATE/DELETE/REPLACE only, else -1) and
+  `lastrowid` (INSERT/REPLACE only, sticky across other statements).
+- `PRAGMA busy_timeout`, `PRAGMA busy_timeout = N` and
+  `PRAGMA busy_timeout(N)` with an integer `N` are answered locally: the
+  server rejects them, and the driver owns the busy budget. Any other spelling
+  (a schema prefix, a quoted name, a non-integer value) is sent to the server.
 - A bare `BEGIN` / `BEGIN TRANSACTION` is rewritten according to the session
   mode: `immediate` → `BEGIN IMMEDIATE`, `exclusive` → `BEGIN EXCLUSIVE`,
   `deferred` and `read_only` → unchanged. An explicit qualifier is never
-  rewritten.
+  rewritten. Comments around either statement do not change this.
+- Limits of reading SQL as text: the driver has a lexer, not a parser, so a
+  statement SQLite would reject is still classified and sent, and the server
+  reports the error. A `PRAGMA` always takes the query path, whether it reads
+  or writes. What a statement does when it runs cannot be read from its text;
+  see the known limit on `INSERT OR ROLLBACK`, `ON CONFLICT ROLLBACK` and
+  `RAISE(ROLLBACK, ...)` in [Transactions](transactions.md).
 - `SQLITE_BUSY` is retried on SQLite's default busy-callback curve until the
   connection's `busy_timeout` budget is spent. Each `executemany` iteration
   retries independently.

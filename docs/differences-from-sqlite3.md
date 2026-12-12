@@ -13,9 +13,12 @@ covers the differences you are most likely to notice when porting code.
   raises `ProgrammingError` (client-side, before any network round-trip).
   Split into separate calls. There is no `executescript()` — it raises
   `NotSupportedError`.
-- **`qmark` parameters only.** Use `?` placeholders. Stdlib also accepts
-  `:name`; this driver advertises only `qmark` and rejects mappings with
-  `ProgrammingError`.
+- **`qmark` parameters only.** Use `?` or `?NNN` placeholders; they are
+  counted as SQLite counts them (`SELECT ?1, ?1` takes one parameter). Stdlib
+  also accepts `:name`; this driver advertises only `qmark` and raises
+  `ProgrammingError` for a mapping and for any named variable in the SQL
+  (`:name`, `@name`, `$name`, `#name`, `:1`, `$1`), in `execute()` and
+  `executemany()`.
 - **Foreign keys are enforced by default.** dqlite defaults every fresh
   connection to `PRAGMA foreign_keys = ON` — the opposite of stdlib/pysqlite,
   which default `OFF`. Issue `PRAGMA foreign_keys = OFF` per connection for
@@ -87,6 +90,8 @@ You can usually ignore these, but they are here so nothing surprises you:
   reports `rowcount` as the affected-row count. That `rowcount` is a dqlite
   extra: stdlib sqlite3 returns `-1` for CTE-prefixed DML (it counts only
   non-CTE DML). `WITH ... SELECT` and `WITH ... RETURNING` return rows as usual.
+  The statement after the CTEs is found whatever the layout (`WITH c(x)AS(...)`,
+  `AS` on its own line, quoted CTE names, `MATERIALIZED`, nested `WITH`).
 
 ### Type-code sentinels: compare with `==`, not `in {}`
 

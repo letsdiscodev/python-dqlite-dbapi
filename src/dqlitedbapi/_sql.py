@@ -1,114 +1,75 @@
 """Statement classification and the driver's SQL rewrites."""
 
 import os
-import re
 from collections.abc import Sequence, Sized
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final
 
-from dqliteclient.sql import (
-    blank_literals_and_comments,
-    leading_keyword,
-    split_statements,
-    strip_leading_comments,
-)
+from dqliteclient.sql import keyword, main_verb, statements, variables
 from dqlitedbapi.exceptions import ProgrammingError
 
 SESSION_MODES: Final[frozenset[str]] = frozenset(
     {"immediate", "deferred", "exclusive", "read_only"}
 )
 
-_ROW_RETURNING: Final[frozenset[str]] = frozenset({"SELECT", "VALUES", "PRAGMA", "EXPLAIN"})
 _DML: Final[frozenset[str]] = frozenset({"INSERT", "UPDATE", "DELETE", "REPLACE"})
 _TX_CONTROL: Final[frozenset[str]] = frozenset(
     {"BEGIN", "COMMIT", "END", "ROLLBACK", "SAVEPOINT", "RELEASE"}
 )
-_RETURNING_RE: Final = re.compile(r"\bRETURNING\b", re.IGNORECASE)
-_BARE_BEGIN_RE: Final = re.compile(r"^\s*BEGIN(?:\s+TRANSACTION)?\s*;?\s*$", re.IGNORECASE)
-_BUSY_TIMEOUT_PRAGMA_RE: Final = re.compile(
-    r"^\s*PRAGMA\s+busy_timeout\s*(?:=\s*(?P<eq>-?\d+)|\(\s*(?P<paren>-?\d+)\s*\))?\s*;?\s*$",
-    re.IGNORECASE,
+# Routing invariant: a statement goes down the exec path only if its verb is listed here and
+# it has no RETURNING. Anything else, recognised or not, goes down the query path: the server
+# runs a write sent as a query correctly, but a row-returning statement sent as an exec fails
+# and can leave the database write-locked.
+_NEVER_RETURNS_ROWS: Final[frozenset[str]] = (
+    _DML
+    | _TX_CONTROL
+    | {"CREATE", "DROP", "ALTER", "VACUUM", "REINDEX", "ANALYZE", "ATTACH", "DETACH"}
 )
 _INT32_MAX: Final[int] = 2**31 - 1
+# int() refuses very long digit strings with a ValueError; nothing this long is in range.
+_MAX_DIGITS: Final[int] = 18
 
 
 @dataclass(frozen=True, slots=True)
 class Statement:
     keyword: str
-    """Leading keyword after comments and any CTE prefix, upper-cased."""
+    """Leading keyword after comments and any CTE prefix, upper-cased; ``"WITH"`` if the
+    statement after the CTEs cannot be found, ``""`` if there is no leading keyword."""
     returns_rows: bool
     is_dml: bool
     is_insert: bool
     is_pragma: bool
     is_tx_control: bool
+    tokens: Sequence[str] = field(repr=False, compare=False)
 
 
-def classify(sql: str) -> Statement:
-    blanked = blank_literals_and_comments(sql)
-    keyword = leading_keyword(blanked)
-    if keyword == "WITH":
-        keyword = leading_keyword(_strip_leading_cte(strip_leading_comments(blanked).upper()))
-    returns_rows = (
-        keyword in _ROW_RETURNING or keyword == "WITH" or _RETURNING_RE.search(blanked) is not None
-    )
-    return Statement(
-        keyword=keyword,
-        returns_rows=returns_rows,
-        is_dml=keyword in _DML,
-        is_insert=keyword in ("INSERT", "REPLACE"),
-        is_pragma=keyword == "PRAGMA",
-        is_tx_control=keyword in _TX_CONTROL,
-    )
-
-
-def _strip_leading_cte(upper: str) -> str:
-    """Return the statement following ``WITH [RECURSIVE] name [(cols)] AS (...), ...``;
-    the input unchanged if it cannot be parsed."""
-    pos = len("WITH")
-    pos = _skip_spaces(upper, pos)
-    if upper.startswith("RECURSIVE", pos):
-        pos = _skip_spaces(upper, pos + len("RECURSIVE"))
-    while True:
-        as_idx = upper.find(" AS", pos)
-        if as_idx == -1 or (as_idx + 3 < len(upper) and upper[as_idx + 3] not in " ("):
-            return upper
-        body = upper.find("(", as_idx + 3)
-        if body == -1:
-            return upper
-        depth = 1
-        i = body + 1
-        while i < len(upper) and depth:
-            if upper[i] == "(":
-                depth += 1
-            elif upper[i] == ")":
-                depth -= 1
-            i += 1
-        if depth:
-            return upper
-        pos = _skip_spaces(upper, i)
-        if pos < len(upper) and upper[pos] == ",":
-            pos = _skip_spaces(upper, pos + 1)
-            continue
-        return upper[pos:]
-
-
-def _skip_spaces(s: str, pos: int) -> int:
-    while pos < len(s) and s[pos].isspace():
-        pos += 1
-    return pos
-
-
-def validate_operation(sql: object) -> str:
-    if not isinstance(sql, str):
-        raise ProgrammingError(f"operation must be a str SQL statement, got {type(sql).__name__}")
-    if "\x00" in sql:
+def classify(operation: object) -> Statement:
+    """Tokenize ``operation`` once and describe it; refuse anything but one statement."""
+    if not isinstance(operation, str):
+        raise ProgrammingError(
+            f"operation must be a str SQL statement, got {type(operation).__name__}"
+        )
+    if "\x00" in operation:
         raise ProgrammingError("the query contains a null character")
-    statements = [s for s in split_statements(sql) if strip_leading_comments(s)]
-    if not statements:
+    found = statements(operation)
+    if not found:
         raise ProgrammingError("empty statement")
-    if len(statements) > 1:
+    if len(found) > 1:
         raise ProgrammingError("You can only execute one statement at a time.")
-    return sql
+    tokens = found[0]
+    verb = main_verb(tokens)
+    is_dml = verb in _DML
+    return Statement(
+        keyword=verb,
+        # str.upper can also turn a non-ASCII word into RETURNING; that errs towards a query.
+        returns_rows=verb not in _NEVER_RETURNS_ROWS
+        or (is_dml and "RETURNING" in map(str.upper, set(tokens))),
+        is_dml=is_dml,
+        is_insert=verb in ("INSERT", "REPLACE"),
+        is_pragma=verb == "PRAGMA",
+        is_tx_control=verb in _TX_CONTROL,
+        tokens=tokens,
+    )
 
 
 def validate_parameters(params: object) -> None:
@@ -137,12 +98,25 @@ def validate_parameters(params: object) -> None:
         )
 
 
-def placeholder_count(sql: str) -> int:
-    return blank_literals_and_comments(sql).count("?")
+def placeholder_count(statement: Statement) -> int:
+    """Parameters SQLite expects: ``?`` takes the next index, ``?NNN`` is index NNN.
+    Raises for a named variable, which the qmark paramstyle cannot bind."""
+    tokens = statement.tokens
+    if not variables(set(tokens) - {"?"}):
+        return tokens.count("?")
+    count = 0
+    for variable in variables(tokens):
+        if variable[0] != "?":
+            raise ProgrammingError(
+                f"named placeholders ({variable}) are not supported; use ? (paramstyle qmark)"
+            )
+        if len(variable) > _MAX_DIGITS:
+            raise ProgrammingError(f"variable number too large: {variable[:_MAX_DIGITS]}...")
+        count = max(count, int(variable[1:])) if len(variable) > 1 else count + 1
+    return count
 
 
-def check_placeholder_count(sql: str, params: Sequence[Any] | None) -> None:
-    expected = placeholder_count(sql)
+def check_placeholder_count(expected: int, params: Sequence[Any] | None) -> None:
     supplied = 0 if params is None else len(params)
     if expected != supplied:
         raise ProgrammingError(
@@ -161,9 +135,10 @@ def validate_executemany_sequence(seq: object) -> None:
         )
 
 
-def rewrite_begin(sql: str, session_mode: str) -> str:
+def rewrite_begin(sql: str, statement: Statement, session_mode: str) -> str:
     """Qualify a bare ``BEGIN`` according to the session mode."""
-    if _BARE_BEGIN_RE.match(sql) is None:
+    words = [keyword(token) for token in statement.tokens[:3]]
+    if words not in (["BEGIN"], ["BEGIN", "TRANSACTION"]):
         return sql
     if session_mode == "immediate":
         return "BEGIN IMMEDIATE"
@@ -172,17 +147,21 @@ def rewrite_begin(sql: str, session_mode: str) -> str:
     return sql
 
 
-def busy_timeout_pragma(sql: str) -> tuple[bool, int | None]:
+def busy_timeout_pragma(statement: Statement) -> tuple[bool, int | None]:
     """``(matched, new_ms)`` for ``PRAGMA busy_timeout [= N | (N)]``; ``new_ms`` is
     ``None`` for the getter form. Out-of-int32 values collapse to 0 as in SQLite."""
-    m = _BUSY_TIMEOUT_PRAGMA_RE.match(sql)
-    if m is None:
+    tokens = statement.tokens
+    if not statement.is_pragma or len(tokens) < 2 or keyword(tokens[1]) != "BUSY_TIMEOUT":
         return False, None
-    raw = m.group("eq") or m.group("paren")
-    if raw is None:
-        return True, None
-    n = int(raw)
-    return True, n if 0 < n <= _INT32_MAX else 0
+    match tokens[2:]:
+        case []:
+            return True, None
+        case ["=", *number] | ["(", *number, ")"]:
+            digits = number[-1] if number else ""
+            if number[:-1] in ([], ["-"]) and digits.isascii() and digits.isdigit():
+                n = int("".join(number)) if len(digits) <= _MAX_DIGITS else 0
+                return True, n if 0 < n <= _INT32_MAX else 0
+    return False, None
 
 
 def validate_session_mode(value: object) -> str:

@@ -55,6 +55,51 @@ class TestClassify:
     def test_not_row_returning(self, sql: str) -> None:
         assert not _sql.classify(sql).returns_rows
 
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c\nAS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c\tAS\t(SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c AS\n(SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c /* x */AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c(x)\nAS (SELECT 1), d AS\n(SELECT 2) INSERT INTO t SELECT * FROM c",
+            "WITH c(x)AS(SELECT 1) INSERT INTO t SELECT x FROM c",
+            "WITH c(x)AS(SELECT 1 AS y) INSERT INTO t SELECT x FROM c",
+            "WITH c(x)AS(SELECT 1)INSERT INTO t SELECT x FROM c",
+            'WITH "my cte" AS (SELECT 1) INSERT INTO t SELECT * FROM "my cte"',
+            "WITH [my cte] AS (SELECT 1) INSERT INTO t SELECT * FROM [my cte]",
+            "WITH c AS MATERIALIZED (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c AS NOT MATERIALIZED (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (WITH e AS (SELECT 1) SELECT * FROM e) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (SELECT ') AS (' AS x) INSERT INTO t SELECT * FROM c",
+            "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) INSERT INTO t "
+            "SELECT x FROM c",
+            "WITH \ufeffc AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH/**/c/**/AS/**/(/**/SELECT/**/1/**/)/**/INSERT/**/INTO t SELECT * FROM c",
+        ],
+    )
+    def test_cte_prefix_skipped_whatever_the_spelling(self, sql: str) -> None:
+        stmt = _sql.classify(sql)
+        assert (stmt.keyword, stmt.is_insert, stmt.returns_rows) == ("INSERT", True, False)
+
+    @pytest.mark.parametrize(
+        ("sql", "keyword", "returns_rows"),
+        [
+            ("WITH replace AS (SELECT 1) SELECT * FROM replace", "SELECT", True),
+            ("WITH c\nAS (SELECT 1) SELECT * FROM c", "SELECT", True),
+            ("WITH c AS (SELECT 1) VALUES (1)", "VALUES", True),
+            ("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c RETURNING x", "INSERT", True),
+            ("WITH c AS (SELECT 1) UPDATE t SET a = 1", "UPDATE", False),
+            ("WITH c AS (SELECT 1) DELETE FROM t", "DELETE", False),
+            ("WITH c AS (SELECT 1) REPLACE INTO t SELECT * FROM c", "REPLACE", False),
+            ("WITH insert_ AS (SELECT 1), delete_ AS (SELECT 2) SELECT 1", "SELECT", True),
+        ],
+    )
+    def test_cte_main_verb(self, sql: str, keyword: str, returns_rows: bool) -> None:
+        stmt = _sql.classify(sql)
+        assert (stmt.keyword, stmt.returns_rows) == (keyword, returns_rows)
+
     def test_dml_flags(self) -> None:
         stmt = _sql.classify("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c")
         assert stmt.is_dml and stmt.is_insert and not stmt.is_pragma
@@ -65,39 +110,178 @@ class TestClassify:
         assert _sql.classify("SAVEPOINT sp").is_tx_control
 
 
-class TestValidateOperation:
+class TestRoutingInvariant:
+    """An uncertain statement goes down the query path, never the exec path: the server
+    runs a write sent as a query, but a row-returning statement sent as an exec fails and
+    can leave the database write-locked."""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "FROBNICATE t",
+            "SELEC 1",
+            '"t"',
+            "?",
+            "42",
+            "'INSERT INTO t VALUES (1)'",
+            "\u0131nsert into t values (1)",
+            "INSERT\ufeffINTO t VALUES (1)",
+            "x'00'",
+            ")",
+            "/* INSERT */ TABLE t",
+        ],
+    )
+    def test_unclassifiable_or_unknown_leading_keyword(self, sql: str) -> None:
+        assert _sql.classify(sql).returns_rows
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "insert into t values (1) returning *",
+            "INSERT INTO t VALUES (1)RETURNING(id)",
+            "INSERT INTO t VALUES (1) /* c */RETURNING/* c */id",
+            "UPDATE t SET a = 1\nRETURNING\ta",
+            "DELETE FROM t RETURNING *",
+            "REPLACE INTO t VALUES (1) RETURNING *",
+            "WITH c AS (SELECT 1) DELETE FROM t RETURNING *",
+            "INSERT INTO t (returning) VALUES (1)",
+        ],
+    )
+    def test_returning(self, sql: str) -> None:
+        assert _sql.classify(sql).returns_rows
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH",
+            "WITH c AS (SELECT 1)",
+            "WITH c AS (SELECT 1",
+            "WITH c AS SELECT 1 INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1)) INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) FROBNICATE",
+            "WITH c AS (SELECT 1) (INSERT INTO t VALUES (1))",
+            'WITH c AS (SELECT 1) "insert" INTO t VALUES (1)',
+            "WITH c AS (SELECT 1), INSERT INTO t VALUES (1)",
+        ],
+    )
+    def test_cte_that_cannot_be_resolved(self, sql: str) -> None:
+        stmt = _sql.classify(sql)
+        assert stmt.returns_rows and stmt.keyword == "WITH" and not stmt.is_dml
+
+    @pytest.mark.parametrize("sql", ["PRAGMA foreign_keys = ON", "EXPLAIN DELETE FROM t"])
+    def test_statements_that_may_return_rows(self, sql: str) -> None:
+        assert _sql.classify(sql).returns_rows
+
+    def test_exec_only_for_a_known_verb_without_returning(self) -> None:
+        for verb in sorted(_sql._NEVER_RETURNS_ROWS):
+            assert not _sql.classify(f"{verb} x").returns_rows
+        assert {"SELECT", "VALUES", "PRAGMA", "EXPLAIN", "WITH"}.isdisjoint(
+            _sql._NEVER_RETURNS_ROWS
+        )
+
+
+class TestOneStatement:
     @pytest.mark.parametrize("sql", ["", "   ", "-- only a comment", "/* c */", ";", " ; -- x\n;"])
     def test_empty(self, sql: str) -> None:
         with pytest.raises(ProgrammingError, match="empty statement"):
-            _sql.validate_operation(sql)
+            _sql.classify(sql)
 
-    def test_multi_statement(self) -> None:
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1; SELECT 2",
+            "SELECT 1;SELECT 2;",
+            "BEGIN; COMMIT",
+            "SELECT ';'; SELECT 2",
+            "CREATE TRIGGER tr AFTER INSERT ON t BEGIN DELETE FROM u; END; SELECT 1",
+        ],
+    )
+    def test_multi_statement(self, sql: str) -> None:
         with pytest.raises(ProgrammingError, match="one statement"):
-            _sql.validate_operation("SELECT 1; SELECT 2")
+            _sql.classify(sql)
 
-    def test_trailing_semicolon_and_comment_allowed(self) -> None:
-        assert _sql.validate_operation("SELECT 1; -- done") == "SELECT 1; -- done"
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1; -- done",
+            "SELECT 1;;",
+            "SELECT ';'",
+            'SELECT 1 AS ";"',
+            "SELECT 1 /* ; */",
+            "SELECT 1 -- ; SELECT 2",
+        ],
+    )
+    def test_trailing_semicolon_and_comment_allowed(self, sql: str) -> None:
+        assert _sql.classify(sql).keyword == "SELECT"
 
     def test_trigger_body_is_one_statement(self) -> None:
         sql = "CREATE TRIGGER tr AFTER INSERT ON t BEGIN UPDATE t SET a = 1; DELETE FROM u; END"
-        assert _sql.validate_operation(sql) == sql
+        assert _sql.classify(sql).keyword == "CREATE"
 
     def test_nul_rejected(self) -> None:
         with pytest.raises(ProgrammingError, match="null character"):
-            _sql.validate_operation("SELECT '\x00'")
+            _sql.classify("SELECT '\x00'")
 
     def test_non_str_rejected(self) -> None:
         with pytest.raises(ProgrammingError, match="str"):
-            _sql.validate_operation(b"SELECT 1")
+            _sql.classify(b"SELECT 1")
+
+
+def _placeholder_count(sql: str) -> int:
+    return _sql.placeholder_count(_sql.classify(sql))
 
 
 class TestPlaceholders:
     def test_literal_question_marks_ignored(self) -> None:
-        assert _sql.placeholder_count("SELECT '?', \"?\", ? -- ?\n, ?") == 2
+        assert _placeholder_count("SELECT '?', \"?\", ? -- ?\n, ?") == 2
+
+    def test_huge_variable_number_is_refused(self) -> None:
+        with pytest.raises(ProgrammingError, match="variable number too large"):
+            _placeholder_count("SELECT ?" + "9" * 5000)
 
     def test_count_mismatch(self) -> None:
         with pytest.raises(ProgrammingError, match="Incorrect number of bindings"):
-            _sql.check_placeholder_count("SELECT ?, ?", (1,))
+            _sql.check_placeholder_count(_placeholder_count("SELECT ?, ?"), (1,))
+
+    @pytest.mark.parametrize(
+        ("sql", "count"),
+        [
+            ("SELECT ?3", 3),
+            ("SELECT ?1, ?1", 1),
+            ("SELECT ?, ?1", 1),
+            ("SELECT ?2, ?", 3),
+            ("SELECT ?1, ?, ?5, ?", 6),
+            ("SELECT a$b, ':x', \"@y\" FROM t", 0),
+            ("SELECT [?], `?`, '?''?', x'3F' /* ? */", 0),
+            ("SELECT 1 /* unterminated ?", 0),
+            ("SELECT ?+?, ?-?", 4),
+        ],
+    )
+    def test_numbered_placeholders_count_as_sqlite_does(self, sql: str, count: int) -> None:
+        # SQLite binds what it is given and leaves the rest NULL, so a miscount is a silent NULL.
+        assert _placeholder_count(sql) == count
+
+    @pytest.mark.parametrize(
+        ("sql", "name"),
+        [
+            ("INSERT INTO t VALUES (:x)", ":x"),
+            ("SELECT @a, $b", "@a"),
+            ("SELECT :name", ":name"),
+            ("SELECT :1", ":1"),
+            ("SELECT $1", "$1"),
+            ("SELECT @1", "@1"),
+            ("SELECT #x", "#x"),
+            ("SELECT ?, :x", ":x"),
+            ("SELECT x=:a", ":a"),
+            ("SELECT :\u00e9", ":\u00e9"),
+            ("SELECT $a::b(c)", "$a::b(c)"),
+        ],
+    )
+    def test_named_placeholders_rejected(self, sql: str, name: str) -> None:
+        with pytest.raises(ProgrammingError, match="named placeholders") as caught:
+            _placeholder_count(sql)
+        assert f"({name})" in str(caught.value)
 
 
 class TestRewriteBegin:
@@ -111,27 +295,66 @@ class TestRewriteBegin:
         ],
     )
     def test_bare_begin(self, mode: str, expected: str) -> None:
-        assert _sql.rewrite_begin("begin transaction;", mode) == expected
+        sql = "begin transaction;"
+        assert _sql.rewrite_begin(sql, _sql.classify(sql), mode) == expected
 
-    @pytest.mark.parametrize("sql", ["BEGIN DEFERRED", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE"])
+    @pytest.mark.parametrize(
+        "sql", ["BEGIN", "/* c */ BEGIN", "BEGIN -- x", "\ufeffbegin\n/* c */transaction ;"]
+    )
+    def test_bare_begin_whatever_the_comments(self, sql: str) -> None:
+        assert _sql.rewrite_begin(sql, _sql.classify(sql), "immediate") == "BEGIN IMMEDIATE"
+
+    @pytest.mark.parametrize(
+        "sql",
+        ["BEGIN DEFERRED", "BEGIN IMMEDIATE", "BEGIN EXCLUSIVE", "BEGIN TRANSACTION x", '"BEGIN"'],
+    )
     def test_explicit_qualifier_untouched(self, sql: str) -> None:
-        assert _sql.rewrite_begin(sql, "immediate") == sql
+        assert _sql.rewrite_begin(sql, _sql.classify(sql), "immediate") == sql
+
+
+def _busy_timeout_pragma(sql: str) -> tuple[bool, int | None]:
+    return _sql.busy_timeout_pragma(_sql.classify(sql))
 
 
 class TestBusyTimeoutPragma:
-    def test_getter(self) -> None:
-        assert _sql.busy_timeout_pragma("PRAGMA busy_timeout") == (True, None)
+    @pytest.mark.parametrize("sql", ["PRAGMA busy_timeout", "/* c */ pragma BUSY_TIMEOUT -- x"])
+    def test_getter(self, sql: str) -> None:
+        assert _busy_timeout_pragma(sql) == (True, None)
 
-    @pytest.mark.parametrize("sql", ["PRAGMA busy_timeout = 250", "pragma busy_timeout(250);"])
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "PRAGMA busy_timeout = 250",
+            "pragma busy_timeout(250);",
+            "PRAGMA busy_timeout=250",
+            "PRAGMA /* c */ busy_timeout /* c */ = /* c */ 250",
+        ],
+    )
     def test_setter(self, sql: str) -> None:
-        assert _sql.busy_timeout_pragma(sql) == (True, 250)
+        assert _busy_timeout_pragma(sql) == (True, 250)
 
-    @pytest.mark.parametrize("value", ["-1", "0", str(2**31)])
+    @pytest.mark.parametrize("value", ["-1", "0", str(2**31), "9" * 5000, "-" + "9" * 5000])
     def test_out_of_range_collapses_to_zero(self, value: str) -> None:
-        assert _sql.busy_timeout_pragma(f"PRAGMA busy_timeout = {value}") == (True, 0)
+        assert _busy_timeout_pragma(f"PRAGMA busy_timeout = {value}") == (True, 0)
 
-    def test_other_pragma(self) -> None:
-        assert _sql.busy_timeout_pragma("PRAGMA foreign_keys") == (False, None)
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "PRAGMA foreign_keys",
+            "PRAGMA",
+            "PRAGMA main.busy_timeout",
+            'PRAGMA "busy_timeout"',
+            "PRAGMA busy_timeout = ?",
+            "PRAGMA busy_timeout = 1.5",
+            "PRAGMA busy_timeout = '250'",
+            "PRAGMA busy_timeout = 250 250",
+            "PRAGMA busy_timeout(250",
+            "PRAGMA busy_timeout =",
+            "SELECT busy_timeout",
+        ],
+    )
+    def test_other_pragma(self, sql: str) -> None:
+        assert _busy_timeout_pragma(sql) == (False, None)
 
 
 class TestBusyCurve:

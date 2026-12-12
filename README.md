@@ -56,7 +56,8 @@ asyncio.run(main())
 
 ## Key facts
 
-- `apilevel = "2.0"`, `paramstyle = "qmark"` (`?` placeholders),
+- `apilevel = "2.0"`, `paramstyle = "qmark"` (`?` and `?NNN` placeholders;
+  named ones such as `:name` or `$1` raise `ProgrammingError`),
   `threadsafety = 2`.
 - **Autocommit by default.** Unlike stdlib `sqlite3`, the driver does not
   auto-`BEGIN` before a statement — wrap writes in an explicit transaction

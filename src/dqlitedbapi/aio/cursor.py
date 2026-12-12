@@ -190,11 +190,11 @@ class AsyncCursor:
 
     async def execute(self, operation: str, parameters: Sequence[Any] | None = None, /) -> Self:
         self._check_open()
-        sql = _sql.validate_operation(operation)
+        statement = _sql.classify(operation)
         _sql.validate_parameters(parameters)
         with self._executing_guard():
             self._reset()
-            await self._execute(sql, parameters)
+            await self._execute(operation, statement, parameters)
         return self
 
     @contextlib.contextmanager
@@ -210,9 +210,11 @@ class AsyncCursor:
         finally:
             self._executing = False
 
-    async def _execute(self, sql: str, parameters: Sequence[Any] | None) -> None:
+    async def _execute(
+        self, sql: str, statement: _sql.Statement, parameters: Sequence[Any] | None
+    ) -> None:
         conn = self._connection
-        matched, new_ms = _sql.busy_timeout_pragma(sql)
+        matched, new_ms = _sql.busy_timeout_pragma(statement)
         if matched:
             if new_ms is not None:
                 conn.busy_timeout = new_ms / 1000
@@ -221,9 +223,8 @@ class AsyncCursor:
             )
             self._rows = [(round(conn.busy_timeout * 1000),)]
             return
-        _sql.check_placeholder_count(sql, parameters)
-        sql = _sql.rewrite_begin(sql, conn.session_mode)
-        statement = _sql.classify(sql)
+        _sql.check_placeholder_count(_sql.placeholder_count(statement), parameters)
+        sql = _sql.rewrite_begin(sql, statement, conn.session_mode)
         params = _adapt(parameters)
 
         async def attempt() -> None:
@@ -241,14 +242,15 @@ class AsyncCursor:
         transaction is open."""
         self._check_open()
         _sql.validate_executemany_sequence(seq_of_parameters)
-        sql = _sql.validate_operation(operation)
+        statement = _sql.classify(operation)
         with self._executing_guard():
             self._reset()
-            await self._executemany(sql, seq_of_parameters)
+            await self._executemany(operation, statement, seq_of_parameters)
         return self
 
-    async def _executemany(self, sql: str, seq_of_parameters: Iterable[Sequence[Any]]) -> None:
-        statement = _sql.classify(sql)
+    async def _executemany(
+        self, sql: str, statement: _sql.Statement, seq_of_parameters: Iterable[Sequence[Any]]
+    ) -> None:
         if statement.is_tx_control:
             raise ProgrammingError(
                 f"executemany() does not accept {statement.keyword}; "
@@ -259,7 +261,7 @@ class AsyncCursor:
                 "executemany() only accepts INSERT / UPDATE / DELETE / REPLACE; "
                 "use execute() for queries and PRAGMA"
             )
-        expected = _sql.placeholder_count(sql)
+        expected = _sql.placeholder_count(statement)
         conn = self._connection
         lastrowid = self._lastrowid
         description: Description = None
@@ -271,12 +273,7 @@ class AsyncCursor:
                 for params in seq_of_parameters:
                     self._check_open()
                     _sql.validate_parameters(params)
-                    supplied = 0 if params is None else len(params)
-                    if supplied != expected:
-                        raise ProgrammingError(
-                            f"Incorrect number of bindings supplied. The current statement "
-                            f"uses {expected}, and there are {supplied} supplied."
-                        )
+                    _sql.check_placeholder_count(expected, params)
                     adapted = _adapt(params)
                     self._description = None
                     self._rows = []
@@ -317,9 +314,11 @@ class AsyncCursor:
         sql: str,
         params: list[Any] | None,
     ) -> None:
+        # The query path also takes every statement the driver is unsure about; see
+        # _sql._NEVER_RETURNS_ROWS for why the exec path must never get one that returns rows.
         if statement.returns_rows:
             columns, column_types, row_types, rows = await call(client.query_raw_typed(sql, params))
-            if not columns:  # write-form PRAGMA: no result set
+            if not columns:  # a write sent as a query: no result set
                 return
             codes = _type_codes(len(columns), column_types, row_types)
             self._description = tuple(

@@ -44,6 +44,7 @@ class StubClient:
 
     def __init__(self) -> None:
         self.statements: list[tuple[str, Sequence[Any] | None]] = []
+        self.paths: list[str] = []
         self.in_transaction = False
         self.is_connected = True
         self.errors: list[BaseException] = []
@@ -65,10 +66,12 @@ class StubClient:
             self.in_transaction = False
 
     async def execute(self, sql: str, params: Sequence[Any] | None = None) -> tuple[int, int]:
+        self.paths.append("exec")
         self._record(sql, params)
         return self.exec_reply
 
     async def query_raw_typed(self, sql: str, params: Sequence[Any] | None = None) -> QueryReply:
+        self.paths.append("query")
         self._record(sql, params)
         return self.query_reply
 
@@ -207,6 +210,128 @@ class TestExecResults:
     async def test_parameters_are_adapted(self, aconn: AsyncConnection, stub: StubClient) -> None:
         await aconn.execute("INSERT INTO t VALUES (?, ?)", (datetime.date(2024, 1, 2), True))
         assert stub.statements[-1][1] == ["2024-01-02", True]
+
+
+class TestRouting:
+    """An uncertain statement goes down the query path, never the exec path."""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1",
+            "FROBNICATE t",
+            "SELEC 1",
+            '"INSERT" INTO t VALUES (1)',
+            "(SELECT 1)",
+            "INSERT\ufeffINTO t VALUES (1)",
+            "INSERT INTO t VALUES (1) RETURNING id",
+            "INSERT INTO t VALUES (1)RETURNING(id)",
+            "DELETE FROM t\nRETURNING\n*",
+            "WITH c AS (SELECT 1) DELETE FROM t RETURNING *",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH c AS (SELECT 1",
+            "WITH c AS (SELECT 1)) INSERT INTO t VALUES (1)",
+            "WITH c AS (SELECT 1) FROBNICATE",
+            "PRAGMA user_version = 5",
+            "EXPLAIN INSERT INTO t VALUES (1)",
+        ],
+    )
+    async def test_query_path(self, aconn: AsyncConnection, stub: StubClient, sql: str) -> None:
+        await aconn.execute(sql)
+        assert (stub.paths, stub.sql) == (["query"], [sql])
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "INSERT INTO t VALUES (1)",
+            "/* c */ update t set a = 1 -- returning",
+            "DELETE FROM t WHERE a = 'RETURNING'",
+            'REPLACE INTO t ("returning") VALUES (1)',
+            "WITH c(x)AS(SELECT 1)INSERT INTO t SELECT x FROM c",
+            "CREATE TABLE t (a)",
+            "CREATE TRIGGER r AFTER INSERT ON t BEGIN DELETE FROM u; END",
+            "DROP TABLE t",
+            "SAVEPOINT s",
+            "COMMIT",
+        ],
+    )
+    async def test_exec_path(self, aconn: AsyncConnection, stub: StubClient, sql: str) -> None:
+        await aconn.execute(sql)
+        assert (stub.paths, stub.sql) == (["exec"], [sql])
+
+    async def test_a_write_sent_down_the_query_path_has_no_result_set(
+        self, aconn: AsyncConnection, stub: StubClient
+    ) -> None:
+        cur = await aconn.execute("FROBNICATE t")
+        assert cur.description is None and cur.rowcount == -1
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "WITH c(x)\nAS (SELECT 1)\nINSERT INTO t SELECT x FROM c",
+            "WITH c(x)AS(SELECT 1) INSERT INTO t SELECT x FROM c",
+            'WITH "my cte" AS (SELECT 1) INSERT INTO t SELECT * FROM "my cte"',
+        ],
+    )
+    async def test_cte_insert_reports_rowcount_and_lastrowid(
+        self, aconn: AsyncConnection, stub: StubClient, sql: str
+    ) -> None:
+        stub.exec_reply = (7, 1)
+        cur = await aconn.execute(sql)
+        assert (stub.paths, cur.rowcount, cur.lastrowid) == (["exec"], 1, 7)
+
+
+class TestPlaceholders:
+    async def test_numbered_placeholder_may_be_reused(
+        self, aconn: AsyncConnection, stub: StubClient
+    ) -> None:
+        await aconn.execute("SELECT ?1, ?1", (7,))
+        assert stub.statements == [("SELECT ?1, ?1", [7])]
+
+    async def test_numbered_placeholder_counts_up_to_its_index(
+        self, aconn: AsyncConnection, stub: StubClient
+    ) -> None:
+        with pytest.raises(ProgrammingError, match="uses 3, and there are 1 supplied"):
+            await aconn.execute("SELECT ?3", (7,))
+        assert stub.sql == []
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "INSERT INTO t VALUES (:x)",
+            "INSERT INTO t VALUES (:1)",
+            "INSERT INTO t VALUES ($1)",
+            "INSERT INTO t VALUES (@1)",
+            "INSERT INTO t VALUES (#x)",
+            "INSERT INTO t VALUES (?, :x)",
+        ],
+    )
+    @pytest.mark.parametrize("params", [None, (), (1,), (1, 2)])
+    async def test_named_placeholder_is_refused_by_execute(
+        self, aconn: AsyncConnection, stub: StubClient, sql: str, params: Any
+    ) -> None:
+        with pytest.raises(ProgrammingError, match="named placeholders"):
+            await aconn.execute(sql, params)
+        assert stub.sql == []
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "INSERT INTO t VALUES (:x)",
+            "INSERT INTO t VALUES (:1)",
+            "INSERT INTO t VALUES ($1)",
+            "INSERT INTO t VALUES (@1)",
+            "INSERT INTO t VALUES (#x)",
+            "INSERT INTO t VALUES (?, :x)",
+        ],
+    )
+    @pytest.mark.parametrize("seq", [[], [(), ()], [(1,)], [(1, 2)]])
+    async def test_named_placeholder_is_refused_by_executemany(
+        self, aconn: AsyncConnection, stub: StubClient, sql: str, seq: Any
+    ) -> None:
+        with pytest.raises(ProgrammingError, match="named placeholders"):
+            await aconn.executemany(sql, seq)
+        assert stub.sql == []
 
 
 class TestErrors:
@@ -380,7 +505,10 @@ class TestSessionMode:
         aconn = AsyncConnection("localhost:19001", session_mode=mode)
         aconn._client = stub  # type: ignore[assignment]
         await aconn.execute("BEGIN")
-        assert stub.sql == [begin]
+        commented = "/* c */ begin -- c\ntransaction;"
+        await aconn.execute(commented)
+        assert stub.sql == [begin, commented if mode == "deferred" else begin]
+        assert stub.paths == ["exec", "exec"]
 
     async def test_switching_to_read_only_emits_pragma(
         self, aconn: AsyncConnection, stub: StubClient
@@ -412,6 +540,8 @@ class TestBusyTimeoutPragma:
         assert aconn.busy_timeout == 0.25
         cur = await aconn.execute("PRAGMA busy_timeout")
         assert await cur.fetchone() == (250,)
+        cur = await aconn.execute("/* c */ pragma busy_timeout(125); -- c")
+        assert await cur.fetchone() == (125,)
         assert stub.sql == []
 
 
@@ -493,6 +623,12 @@ class TestExecutemany:
         cur = await aconn.executemany("INSERT INTO t VALUES (?) RETURNING id", [(1,), (2,)])
         assert await cur.fetchall() == [(1,), (1,)]
         assert cur.rowcount == 2
+
+    async def test_cte_on_its_own_line(self, aconn: AsyncConnection, stub: StubClient) -> None:
+        stub.exec_reply = (5, 1)
+        sql = "WITH c(x)\nAS (SELECT ?)\nINSERT INTO t SELECT x FROM c"
+        cur = await aconn.executemany(sql, [(1,), (2,)])
+        assert cur.rowcount == 2 and stub.sql == [sql, sql]
 
     async def test_empty_sequence(self, aconn: AsyncConnection, stub: StubClient) -> None:
         cur = await aconn.executemany("INSERT INTO t VALUES (?)", [])
