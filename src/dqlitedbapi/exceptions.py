@@ -58,7 +58,7 @@ __all__ = [
 FAILED_TO_CONNECT_PREFIX: Final[str] = "Failed to connect: "
 CLUSTER_POLICY_REJECTION_PREFIX: Final[str] = "Cluster policy rejection"
 
-# LEADERSHIP_LOST is raised from the raft apply callback, i.e. after the entry was
+# LEADERSHIP_LOST can come from the raft apply callback, i.e. after the entry was
 # submitted, so the write is in doubt. NOT_LEADER is a clean pre-apply rejection.
 AMBIGUOUS_COMMIT_CODES: Final[frozenset[int]] = frozenset(
     {SQLITE_IOERR_LEADERSHIP_LOST, SQLITE_IOERR_LEADERSHIP_LOST_LEGACY}
@@ -123,7 +123,10 @@ class OperationalError(DatabaseError):
 
 
 class AmbiguousCommitError(OperationalError):
-    """COMMIT lost leadership after the entry was submitted; the write may or may not persist."""
+    """A request that can commit a write failed and the write may or may not have been applied.
+
+    ``code`` is ``None`` when the session was lost before any reply.
+    """
 
 
 class IntegrityError(DatabaseError):
@@ -263,6 +266,9 @@ def classify(code: int | None) -> type[Error]:
 def translate(exc: BaseException) -> Error | None:
     """Map a client-layer exception to its dbapi equivalent; ``None`` if it is not one."""
     raw = getattr(exc, "raw_message", None) or str(exc)
+    # First: the client's lost-session form is also a DqliteConnectionError.
+    if isinstance(exc, _client.AmbiguousCommitError):
+        return AmbiguousCommitError(exc.message, code=exc.code, raw_message=exc.raw_message)
     if isinstance(exc, _client.OperationalError):
         return classify(exc.code)(exc.message, code=exc.code, raw_message=exc.raw_message)
     if isinstance(exc, _client.ClusterPolicyError):

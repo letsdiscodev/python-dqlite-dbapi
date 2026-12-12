@@ -11,11 +11,13 @@ import dqliteclient.exceptions as client_exc
 import dqlitedbapi
 from dqlitedbapi import _busy, _sql
 from dqlitedbapi.exceptions import (
+    AmbiguousCommitError,
     DataError,
     IntegrityError,
     InterfaceError,
     OperationalError,
     ProgrammingError,
+    is_no_transaction_error,
     translate,
 )
 from dqlitewire import SQLITE_BUSY, SQLITE_CONSTRAINT
@@ -60,8 +62,6 @@ class TestClassify:
         assert _sql.classify("UPDATE t SET a = 1").is_dml
         assert not _sql.classify("UPDATE t SET a = 1").is_insert
         assert _sql.classify("PRAGMA foreign_keys = ON").is_pragma
-        assert _sql.classify("END").is_commit
-        assert _sql.classify("/* x */ commit").is_commit
         assert _sql.classify("SAVEPOINT sp").is_tx_control
 
 
@@ -165,6 +165,26 @@ class TestTranslate:
     def test_connection_error_keeps_code(self) -> None:
         mapped = translate(client_exc.DqliteConnectionError("gone", code=10250))
         assert type(mapped) is OperationalError and mapped.code == 10250
+
+    def test_ambiguous_commit_keeps_its_class_and_code(self) -> None:
+        exc = client_exc.AmbiguousCommitError("in doubt", 10506, raw_message="leadership lost")
+        mapped = translate(exc)
+        assert type(mapped) is AmbiguousCommitError
+        assert (mapped.code, str(mapped), mapped.raw_message) == (
+            10506,
+            "in doubt",
+            "leadership lost",
+        )
+
+    def test_ambiguous_connection_error_is_ambiguous_with_no_code(self) -> None:
+        exc = client_exc.AmbiguousConnectionError("connection lost before the reply")
+        assert isinstance(exc, client_exc.DqliteConnectionError)
+        mapped = translate(exc)
+        assert type(mapped) is AmbiguousCommitError
+        assert mapped.code is None and mapped.sqlite_errorname is None
+        assert not _busy.is_busy(mapped)
+        assert not is_no_transaction_error(mapped)
+        assert repr(mapped) == "AmbiguousCommitError('connection lost before the reply')"
 
     def test_policy_rejection_is_interface_error_with_prefix(self) -> None:
         mapped = translate(client_exc.ClusterPolicyError("denied"))

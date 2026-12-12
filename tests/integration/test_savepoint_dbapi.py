@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from dqlitedbapi import connect
 from dqlitedbapi.aio import aconnect
 
@@ -136,3 +138,28 @@ async def test_async_savepoint_autobegin_persists_on_commit(cluster_address: str
         assert await cur.fetchall() == [(1,)]
     finally:
         await conn.close()
+
+
+@pytest.mark.parametrize("verb", ["commit", "rollback"])
+def test_sync_commit_and_rollback_after_a_released_savepoint_are_silent(
+    cluster_address: str, verb: str
+) -> None:
+    """The released savepoint already committed, so the server answers "no transaction
+    is active" and the call is a no-op that settles ``in_transaction``."""
+    conn = connect(cluster_address, timeout=2.0)
+    try:
+        cur = conn.cursor()
+        cur.execute(f"DROP TABLE IF EXISTS test_sp_dbapi_released_{verb}")
+        cur.execute(f"CREATE TABLE test_sp_dbapi_released_{verb} (n INTEGER PRIMARY KEY)")
+        cur.execute("SAVEPOINT sp1")
+        cur.execute(f"INSERT INTO test_sp_dbapi_released_{verb} (n) VALUES (1)")
+        cur.execute("RELEASE sp1")
+        assert conn.in_transaction is True
+        getattr(conn, verb)()
+        assert conn.in_transaction is False
+        getattr(conn, verb)()
+
+        cur.execute(f"SELECT n FROM test_sp_dbapi_released_{verb}")
+        assert cur.fetchall() == [(1,)]
+    finally:
+        conn.close()

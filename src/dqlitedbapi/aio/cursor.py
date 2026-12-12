@@ -10,12 +10,9 @@ from typing import TYPE_CHECKING, Any, Final, NoReturn, Self
 from dqlitedbapi import _sql
 from dqlitedbapi._busy import retry_on_busy
 from dqlitedbapi.exceptions import (
-    AMBIGUOUS_COMMIT_CODES,
-    AmbiguousCommitError,
     DataError,
     InterfaceError,
     NotSupportedError,
-    OperationalError,
     ProgrammingError,
     call,
 )
@@ -332,17 +329,7 @@ class AsyncCursor:
             self._index = 0
             self._rowcount = -1 if statement.is_pragma else len(rows)
             return
-        try:
-            last_id, affected = await call(client.execute(sql, params))
-        except OperationalError as exc:
-            if statement.is_commit and exc.code in AMBIGUOUS_COMMIT_CODES:
-                raise AmbiguousCommitError(
-                    "ambiguous commit: leadership lost during COMMIT; the write may or may "
-                    f"not have been persisted. Original: {exc}",
-                    code=exc.code,
-                    raw_message=exc.raw_message,
-                ) from exc
-            raise
+        last_id, affected = await call(client.execute(sql, params))
         if statement.is_insert:
             self._lastrowid = _signed(last_id)
         self._rowcount = _signed(affected) if statement.is_dml else -1

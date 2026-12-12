@@ -28,9 +28,7 @@ from dqlitedbapi._busy import retry_on_busy
 from dqlitedbapi._stubs import UnsupportedSqlite3Api
 from dqlitedbapi.aio.cursor import AsyncCursor
 from dqlitedbapi.exceptions import (
-    AMBIGUOUS_COMMIT_CODES,
     FAILED_TO_CONNECT_PREFIX,
-    AmbiguousCommitError,
     ErrorAttributes,
     InterfaceError,
     NotSupportedError,
@@ -161,8 +159,7 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
 
     @property
     def in_transaction(self) -> bool:
-        """Conservative: set by BEGIN / SAVEPOINT, cleared by COMMIT / ROLLBACK, so it can
-        read True after the outermost savepoint was released; see docs/transactions.md."""
+        """True unless no transaction is known to be open; see docs/transactions.md."""
         client = self._client
         return client is not None and client.in_transaction
 
@@ -394,13 +391,6 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
             except OperationalError as exc:
                 if is_no_transaction_error(exc):
                     return
-                if verb == "COMMIT" and exc.code in AMBIGUOUS_COMMIT_CODES:
-                    raise AmbiguousCommitError(
-                        "ambiguous commit: leadership lost during COMMIT; the write may or "
-                        f"may not have been persisted. Original: {exc}",
-                        code=exc.code,
-                        raw_message=exc.raw_message,
-                    ) from exc
                 raise
 
     @contextlib.asynccontextmanager

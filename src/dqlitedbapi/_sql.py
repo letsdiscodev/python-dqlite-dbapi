@@ -40,7 +40,6 @@ class Statement:
     is_dml: bool
     is_insert: bool
     is_pragma: bool
-    is_commit: bool
     is_tx_control: bool
 
 
@@ -58,7 +57,6 @@ def classify(sql: str) -> Statement:
         is_dml=keyword in _DML,
         is_insert=keyword in ("INSERT", "REPLACE"),
         is_pragma=keyword == "PRAGMA",
-        is_commit=keyword in ("COMMIT", "END"),
         is_tx_control=keyword in _TX_CONTROL,
     )
 

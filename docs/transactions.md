@@ -58,19 +58,23 @@ in `BEGIN` / `COMMIT` / `ROLLBACK`. Calling `commit()` or `rollback()`
 inside the block raises `InterfaceError`, because the block owns the
 boundaries; use `SAVEPOINT` for nesting.
 
-`in_transaction` is a conservative local flag: `BEGIN` and `SAVEPOINT` set
-it, `COMMIT` and `ROLLBACK` clear it, and `RELEASE` leaves it alone. After
-releasing an outermost savepoint opened outside a `BEGIN` the engine is back
-in autocommit but the flag stays `True` until the next `COMMIT` or
-`ROLLBACK`; the driver treats the server's "no transaction is active" reply
-to that redundant statement as success.
+`in_transaction` is the client's local view, inferred from the statements
+sent and the replies received, and it is conservative: it is `False` only
+when no transaction is known to be open. `BEGIN` and `SAVEPOINT` set it and
+`COMMIT` and `ROLLBACK` clear it. It stays `True` when the client cannot
+tell: after releasing a savepoint opened outside a `BEGIN` (the engine is
+back in autocommit if that was the outermost one), and after an error on
+which SQLite may have rolled the transaction back on its own. The next
+`commit()` or `rollback()` settles it: the driver sends the statement and
+treats the server's "no transaction is active" reply as success.
 
 ## `commit()` / `rollback()` details
 
 - Calling `commit()` / `rollback()` before any query has run is a silent
   no-op (the driver won't open a TCP connection just to send a COMMIT).
 - Calling them with no active transaction (e.g. right after DDL) is also a
-  silent success, matching stdlib `sqlite3`.
+  silent success, matching stdlib `sqlite3`. Nothing is sent when
+  `in_transaction` is `False`.
 - **Commit failures propagate.** Silent swallowing would risk hiding data
   loss, so a failing commit raises.
 
@@ -84,16 +88,64 @@ including `"SERIALIZABLE"` and `"AUTOCOMMIT"` — raises `ProgrammingError`,
 because the qualifier cannot change dqlite's single serialized isolation
 level.
 
-## Leader flips during COMMIT
+## Writes in doubt
 
-If the leader loses leadership *after* the COMMIT entry was submitted, the
-write is in doubt — Raft may already have replicated it — and the driver
-raises `AmbiguousCommitError` (an `OperationalError` subclass, so
-`except OperationalError` still catches it). Use idempotent DML (`INSERT OR
-REPLACE`, `UPDATE` on a unique key) or an out-of-band state check before
-retrying. A plain not-leader rejection *before* the entry was submitted is a
-clean failure (the write definitely did not apply) and raises a plain
-`OperationalError`.
+A write can be applied even though the caller gets an error: the leader
+reports leadership lost (result code 10506, or 8458 from older servers), or
+the connection breaks after the request may have been sent and before the
+reply comes back. For a `COMMIT` / `END`, a `RELEASE`, or a write that is not
+inside an explicit `BEGIN` (in autocommit each write is its own commit), the
+driver then raises `AmbiguousCommitError` (an `OperationalError` subclass, so
+`except OperationalError` still catches it). Raft may already have replicated
+the entry. Use idempotent DML (`INSERT OR REPLACE`, `UPDATE` on a unique key)
+or an out-of-band state check before retrying.
+
+| Request | Failure | Raised |
+| --- | --- | --- |
+| `COMMIT` / `END`, `RELEASE`, or a write not inside an explicit `BEGIN` | leadership lost | `AmbiguousCommitError` with the server's `code` |
+| same | connection lost before the reply | `AmbiguousCommitError` with `code` `None` |
+| a write inside an explicit `BEGIN`, a `ROLLBACK`, or a read | either | plain `OperationalError` |
+| any | not-leader rejection, bad parameter, connection already closed before sending | unchanged |
+
+Leadership lost is reported both after the entry was submitted and, in
+autocommit, by the check the server runs before the statement; the two are
+indistinguishable to the client, so both are treated as in doubt. A plain
+not-leader rejection is a clean failure (the write did not apply) and raises a
+plain `OperationalError`, and so does a write inside a `BEGIN` whose session
+is lost: the transaction goes with it.
+
+`code` is the server's result code for leadership lost and `None` when the
+connection was lost, so check it for `None` before comparing or decoding it.
+After a lost connection the connection object is invalidated; open a new one.
+In `executemany`, `completed_iterations` counts the iterations that finished
+before the one in doubt.
+
+The rule lives in the client (`dqliteclient.DqliteConnection`), which knows
+the transaction state at the time the request was sent; the driver only maps
+the client's exception to its own class, with the client's exception as the
+`__cause__`. See "Writes in doubt" in the client's `docs/architecture.md` for
+the exact classification.
+
+The rule errs on the side of reporting. `AmbiguousCommitError` is also raised
+in these cases, where nothing can have been applied:
+
+- a `PRAGMA` that takes an argument but only reads (`PRAGMA table_info(t)`)
+  or only changes the session (`PRAGMA foreign_keys = ON`);
+- a read-only `WITH` that mentions `INSERT`, `UPDATE`, `DELETE` or `REPLACE`
+  outside a string, such as a call to `replace()`;
+- a `RELEASE` of an inner savepoint, a write after a `SAVEPOINT` opened
+  outside a `BEGIN`, and a `commit()` sent while `in_transaction` is `True`
+  only because the client cannot tell (see above);
+- a failure while sending, when no complete request reached the server.
+
+Known limits, where an applied write can still surface as a plain error:
+
+- A caller-side timeout or cancellation around a write (`asyncio.timeout`,
+  task cancellation) surfaces as `TimeoutError` or `CancelledError` and
+  invalidates the connection.
+- Result code 10 with the text "leader exec failed" is the server's catch-all
+  for Raft failures, some of which happen after the entry was sent to the
+  followers. It stays a plain `OperationalError`.
 
 ## With SQLAlchemy
 

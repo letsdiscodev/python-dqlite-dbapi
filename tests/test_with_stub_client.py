@@ -87,6 +87,11 @@ def server_error(code: int, message: str = "server says no") -> client_exc.Opera
     return client_exc.OperationalError(message, code)
 
 
+def in_doubt() -> client_exc.AmbiguousCommitError:
+    """What the client raises for a committing request that lost leadership."""
+    return client_exc.AmbiguousCommitError("leadership lost", LEADERSHIP_LOST)
+
+
 @pytest.fixture
 def stub() -> StubClient:
     return StubClient()
@@ -284,7 +289,7 @@ class TestTransactions:
         self, aconn: AsyncConnection, stub: StubClient
     ) -> None:
         await aconn.execute("BEGIN")
-        stub.errors.append(server_error(LEADERSHIP_LOST, "leadership lost"))
+        stub.errors.append(in_doubt())
         with pytest.raises(AmbiguousCommitError) as info:
             await aconn.commit()
         assert info.value.code == LEADERSHIP_LOST
@@ -293,7 +298,7 @@ class TestTransactions:
         self, aconn: AsyncConnection, stub: StubClient
     ) -> None:
         await aconn.execute("BEGIN")
-        stub.errors.append(server_error(LEADERSHIP_LOST, "leadership lost"))
+        stub.errors.append(in_doubt())
         with pytest.raises(AmbiguousCommitError):
             await aconn.execute("COMMIT")
 
@@ -306,13 +311,26 @@ class TestTransactions:
             await aconn.commit()
         assert type(info.value) is OperationalError
 
-    async def test_leadership_lost_on_insert_is_not_ambiguous(
+    @pytest.mark.parametrize(
+        "sql", ["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (1) RETURNING id"]
+    )
+    async def test_leadership_lost_on_insert_is_ambiguous(
+        self, aconn: AsyncConnection, stub: StubClient, sql: str
+    ) -> None:
+        stub.errors.append(in_doubt())
+        with pytest.raises(AmbiguousCommitError) as info:
+            await aconn.execute(sql)
+        assert info.value.code == LEADERSHIP_LOST
+
+    async def test_lost_session_on_insert_is_ambiguous_without_a_code(
         self, aconn: AsyncConnection, stub: StubClient
     ) -> None:
-        stub.errors.append(server_error(LEADERSHIP_LOST, "leadership lost"))
-        with pytest.raises(OperationalError) as info:
+        stub.disconnect_on_error = True
+        stub.errors.append(client_exc.AmbiguousConnectionError("connection lost"))
+        with pytest.raises(AmbiguousCommitError, match="connection lost") as info:
             await aconn.execute("INSERT INTO t VALUES (1)")
-        assert type(info.value) is OperationalError
+        assert info.value.code is None
+        assert aconn.invalidated
 
     async def test_transaction_block_commits(
         self, aconn: AsyncConnection, stub: StubClient
@@ -589,7 +607,7 @@ class TestSyncSurface:
         conn.rollback()
         assert stub.sql == ["BEGIN IMMEDIATE", "ROLLBACK"]
         conn.execute("BEGIN")
-        stub.errors.append(server_error(LEADERSHIP_LOST, "leadership lost"))
+        stub.errors.append(in_doubt())
         with pytest.raises(AmbiguousCommitError):
             conn.commit()
 
