@@ -227,7 +227,7 @@ def test_statement_agrees_with_sqlite(sql: str, setup: tuple[str, ...]) -> None:
     "sql",
     [
         "SELECT ?0",
-        "SELECT ?32767",
+        "SELECT ?9999999999",
         "SELECT #1",
         "SELECT $",
         "SELECT ? ?",
