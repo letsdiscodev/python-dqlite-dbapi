@@ -104,7 +104,8 @@ class Connection(UnsupportedSqlite3Api, ErrorAttributes):
                 return self._loop.run(coro)
             except concurrent.futures.CancelledError as exc:
                 raise InterfaceError(
-                    f"Connection force-closed during operation (id={id(self)})"
+                    f"Connection force-closed during operation (id={id(self)})",
+                    connection_lost=True,
                 ) from exc
             except (KeyboardInterrupt, SystemExit):
                 self.force_close_transport()

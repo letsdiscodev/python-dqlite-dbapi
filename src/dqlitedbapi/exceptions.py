@@ -54,7 +54,6 @@ __all__ = [
     "Warning",
 ]
 
-# Message prefixes sqlalchemy-dqlite matches on; keep them stable.
 FAILED_TO_CONNECT_PREFIX: Final[str] = "Failed to connect: "
 CLUSTER_POLICY_REJECTION_PREFIX: Final[str] = "Cluster policy rejection"
 
@@ -73,11 +72,13 @@ class Error(Exception):
     """Base class of all driver errors.
 
     ``code`` is the SQLite/dqlite result code when the server supplied one;
-    ``raw_message`` is the untruncated server text.
+    ``raw_message`` is the untruncated server text. ``connection_lost`` is true when
+    the connection cannot be used any more and a new one is needed.
     """
 
     code: int | None
     raw_message: str
+    connection_lost: bool
 
     def __init__(
         self,
@@ -85,11 +86,13 @@ class Error(Exception):
         code: int | None = None,
         *,
         raw_message: str | None = None,
+        connection_lost: bool = False,
     ) -> None:
         text = message if isinstance(message, str) else str(message)
         super().__init__(_cap(text))
         self.code = code
         self.raw_message = _cap(text if raw_message is None else raw_message)
+        self.connection_lost = connection_lost
 
     @property
     def sqlite_errorcode(self) -> int | None:
@@ -127,6 +130,16 @@ class AmbiguousCommitError(OperationalError):
 
     ``code`` is ``None`` when the session was lost before any reply.
     """
+
+    def __init__(
+        self,
+        message: object = "",
+        code: int | None = None,
+        *,
+        raw_message: str | None = None,
+        connection_lost: bool = True,
+    ) -> None:
+        super().__init__(message, code, raw_message=raw_message, connection_lost=connection_lost)
 
 
 class IntegrityError(DatabaseError):
@@ -169,7 +182,8 @@ def raise_if_forked(pid: int) -> None:
     if os.getpid() != pid:
         raise InterfaceError(
             f"Connection used after fork; reconstruct it in the child process "
-            f"(created in pid {pid}, current pid {os.getpid()})"
+            f"(created in pid {pid}, current pid {os.getpid()})",
+            connection_lost=True,
         )
 
 
@@ -263,6 +277,28 @@ def classify(code: int | None) -> type[Error]:
     return _CODE_TO_CLASS.get(primary_sqlite_code(code), OperationalError)
 
 
+# Server text under SQLITE_ERROR when raft, not SQLite, failed the request.
+_RAFT_FAILURE_MARKERS: Final[tuple[str, ...]] = (
+    "server is shutting down",
+    "operation canceled",
+    "no connection to remote server",
+)
+# The client's own "this handle is unusable" InterfaceError wordings.
+_CLIENT_UNUSABLE_MARKERS: Final[tuple[str, ...]] = (
+    "is closed",
+    "used after fork",
+    "is bound to a different event loop",
+)
+
+
+def reply_means_connection_lost(code: int | None, raw_message: str) -> bool:
+    """Whether a server failure reply means the session cannot go on."""
+    if code in LEADER_ERROR_CODES or code in BARE_DATABASE_ERROR_CODES:
+        return True
+    text = raw_message.lower()
+    return code == SQLITE_ERROR and any(marker in text for marker in _RAFT_FAILURE_MARKERS)
+
+
 def translate(exc: BaseException) -> Error | None:
     """Map a client-layer exception to its dbapi equivalent; ``None`` if it is not one."""
     raw = getattr(exc, "raw_message", None) or str(exc)
@@ -270,25 +306,32 @@ def translate(exc: BaseException) -> Error | None:
     if isinstance(exc, _client.AmbiguousCommitError):
         return AmbiguousCommitError(exc.message, code=exc.code, raw_message=exc.raw_message)
     if isinstance(exc, _client.OperationalError):
-        return classify(exc.code)(exc.message, code=exc.code, raw_message=exc.raw_message)
+        return classify(exc.code)(
+            exc.message,
+            code=exc.code,
+            raw_message=exc.raw_message,
+            connection_lost=reply_means_connection_lost(exc.code, raw),
+        )
     if isinstance(exc, _client.ClusterPolicyError):
         return InterfaceError(f"{CLUSTER_POLICY_REJECTION_PREFIX}; {exc}", raw_message=raw)
     if isinstance(exc, _client.DqliteConnectionError):
-        return OperationalError(str(exc), code=exc.code, raw_message=raw)
+        return OperationalError(str(exc), code=exc.code, raw_message=raw, connection_lost=True)
     if isinstance(exc, _client.ClusterError | _client.ProtocolError):
-        return OperationalError(str(exc), raw_message=raw)
+        return OperationalError(str(exc), raw_message=raw, connection_lost=True)
     if isinstance(exc, _client.DataError):
         return DataError(str(exc), raw_message=raw)
     if isinstance(exc, EncodeError):
         return DataError(f"wire encode failed: {exc}", raw_message=raw)
     if isinstance(exc, _client.InterfaceError):
-        return InterfaceError(str(exc), raw_message=raw)
+        text = str(exc).lower()
+        lost = any(marker in text for marker in _CLIENT_UNUSABLE_MARKERS)
+        return InterfaceError(str(exc), raw_message=raw, connection_lost=lost)
     if isinstance(exc, _client.DqliteError):
         return DatabaseError(
             f"unrecognized client error ({type(exc).__name__}): {exc}", raw_message=raw
         )
     if isinstance(exc, OSError):
-        return OperationalError(str(exc), raw_message=raw)
+        return OperationalError(str(exc), raw_message=raw, connection_lost=True)
     return None
 
 

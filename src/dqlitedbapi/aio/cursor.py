@@ -177,7 +177,9 @@ class AsyncCursor:
 
     def _check_open(self) -> None:
         if self._closed:
-            raise InterfaceError(f"Cursor is closed (id={id(self)})")
+            raise InterfaceError(
+                f"Cursor is closed (id={id(self)})", connection_lost=self._connection.closed
+            )
 
     def _reset(self) -> None:
         self._description = None

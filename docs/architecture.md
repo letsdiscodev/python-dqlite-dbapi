@@ -190,17 +190,21 @@ Client exceptions are translated at the boundary by `exceptions.translate`:
 | any other `DqliteError` | `DatabaseError` |
 
 Every raised error keeps `code` and `raw_message` (the untruncated server
-text). Connect-time failures are prefixed `Failed to connect: `. These
-prefixes and the `Connection is closed` / `Cursor is closed` /
-`invalidated (id=` wordings are load-bearing: `sqlalchemy-dqlite` classifies
-disconnects on them.
+text). Connect-time failures are prefixed `Failed to connect: `.
+
+Every error also carries `connection_lost`. It is true when the connection
+cannot be used any more: the transport or the cluster failed, the server
+replied with a leader-change or corruption code, the outcome of a write is in
+doubt, or the connection is closed, invalidated, used after a fork or used
+from another event loop. It is set where the error is made, so callers and
+`sqlalchemy-dqlite` read it and do not have to match on message text.
 
 ## Contract with sqlalchemy-dqlite
 
 The dialect relies on exactly this dbapi surface, beyond PEP 249 itself:
 
-- module: `connect`, exception classes, `paramstyle`, `sqlite_version_info`,
-  `FAILED_TO_CONNECT_PREFIX`, `CLUSTER_POLICY_REJECTION_PREFIX`;
+- module: `connect`, exception classes and their `connection_lost` attribute,
+  `paramstyle`, `sqlite_version_info`;
 - module: `SESSION_MODES`, `validate_session_mode`;
 - connection: `cursor()`, `commit()`, `rollback()`, `close()`,
   `force_close_transport()`, `connect()` (async), `session_mode`,

@@ -248,11 +248,12 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
     def _check_usable(self) -> None:
         raise_if_forked(self._pid)
         if self._closed:
-            raise InterfaceError(f"Connection is closed (id={id(self)})")
+            raise InterfaceError(f"Connection is closed (id={id(self)})", connection_lost=True)
         if self._invalidated:
             raise InterfaceError(
                 f"Connection invalidated (id={id(self)}): the wire session was lost; "
-                "open a new connection"
+                "open a new connection",
+                connection_lost=True,
             )
 
     def _get_lock(self) -> asyncio.Lock:
@@ -263,7 +264,8 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
         elif self._loop is not loop:
             raise InterfaceError(
                 "AsyncConnection is bound to a different event loop; connections cannot be "
-                "shared across loops or asyncio.run() calls"
+                "shared across loops or asyncio.run() calls",
+                connection_lost=True,
             )
         return self._lock
 
@@ -296,6 +298,7 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
                     f"{FAILED_TO_CONNECT_PREFIX}{mapped}",
                     code=mapped.code,
                     raw_message=mapped.raw_message,
+                    connection_lost=mapped.connection_lost,
                 )
             raise mapped from exc
         if self._session_mode == "read_only":
@@ -306,7 +309,7 @@ class AsyncConnection(UnsupportedSqlite3Api, ErrorAttributes):
                 raise
         if self._closed:  # close() / force_close_transport() ran while we were connecting
             client.terminate()
-            raise InterfaceError(f"Connection is closed (id={id(self)})")
+            raise InterfaceError(f"Connection is closed (id={id(self)})", connection_lost=True)
         self._client = client
         return client
 

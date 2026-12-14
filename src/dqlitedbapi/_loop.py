@@ -68,7 +68,10 @@ class LoopThread:
         for future in inflight:
             with contextlib.suppress(concurrent.futures.InvalidStateError):
                 future.set_exception(
-                    InterfaceError("Connection closed while an operation was in flight")
+                    InterfaceError(
+                        "Connection closed while an operation was in flight",
+                        connection_lost=True,
+                    )
                 )
         if not loop.is_running():
             with contextlib.suppress(Exception):
@@ -79,7 +82,9 @@ class LoopThread:
             if self._thread is not None and self._thread.is_alive() and self._loop is not None:
                 return self._loop
             if self._loop is not None and self._loop.is_closed():
-                raise InterfaceError("Connection is closed (event loop thread stopped)")
+                raise InterfaceError(
+                    "Connection is closed (event loop thread stopped)", connection_lost=True
+                )
             loop = asyncio.new_event_loop()
             started = threading.Event()
 

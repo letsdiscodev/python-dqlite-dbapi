@@ -14,8 +14,6 @@ def test_module_surface() -> None:
             "connect",
             "paramstyle",
             "sqlite_version_info",
-            "FAILED_TO_CONNECT_PREFIX",
-            "CLUSTER_POLICY_REJECTION_PREFIX",
             "SESSION_MODES",
             "validate_session_mode",
             "Error",
@@ -27,6 +25,7 @@ def test_module_surface() -> None:
         ):
             assert hasattr(module, name), f"{module.__name__}.{name}"
     assert callable(format_utc_offset)
+    assert dqlitedbapi.Error("x").connection_lost is False
 
 
 def test_connection_and_cursor_surface() -> None:
