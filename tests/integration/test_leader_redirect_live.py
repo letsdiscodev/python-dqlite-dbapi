@@ -6,7 +6,6 @@ in the session see a stable starting state.
 
 from __future__ import annotations
 
-import contextlib
 import os
 from typing import TYPE_CHECKING
 
@@ -95,8 +94,7 @@ def test_connect_after_leader_flip_routes_to_new_leader(
         finally:
             conn.close()
     finally:
-        with contextlib.suppress(Exception):
-            asyncio.run(cluster_control.transfer_leadership_to(starting.node_id))
+        asyncio.run(cluster_control.restore_leader(starting))
 
 
 @pytest.mark.integration
