@@ -1,0 +1,34 @@
+name: Integration
+
+# Starts the cross-package suite in python-dqlite-dev for the pushed branch:
+# lint, type-check, unit and integration tests of the four packages against a
+# real cluster. The result shows in that repo's Actions tab. The token and the
+# way branches are matched across repos are described in its README, under CI.
+
+on:
+  push:
+    branches: ["**"]
+
+permissions: {}
+
+jobs:
+  start:
+    name: Start the run in python-dqlite-dev
+    if: github.repository_owner == 'letsdiscodev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - name: Start the run
+      env:
+        GH_TOKEN: ${{ secrets.DEV_REPO_ACTIONS_TOKEN }}
+        BRANCH: ${{ github.ref_name }}
+        SOURCE: ${{ github.repository }}@${{ github.sha }}
+      run: |
+        if [ -z "$GH_TOKEN" ]; then
+          echo "::warning::Secret DEV_REPO_ACTIONS_TOKEN is not set: no integration run was started."
+          exit 0
+        fi
+        gh workflow run integration.yml --repo letsdiscodev/python-dqlite-dev \
+          --ref main -f branch="$BRANCH" -f source="$SOURCE"
+        echo "Started: https://github.com/letsdiscodev/python-dqlite-dev/actions/workflows/integration.yml" \
+          >> "$GITHUB_STEP_SUMMARY"
