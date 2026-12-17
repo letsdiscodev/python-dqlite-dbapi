@@ -231,16 +231,23 @@ class TestLostReply:
         with pytest.raises(AmbiguousCommitError):
             await aconn.execute(sql)
 
-    @pytest.mark.parametrize("sql", ["PRAGMA table_info(t)", "PRAGMA foreign_keys = ON"])
-    async def test_pragma_that_only_reads_or_only_changes_the_session_is_over_reported(
-        self, aconn: AsyncConnection, proto: FakeProtocol, sql: str
+    async def test_pragma_that_only_reads_and_is_not_listed_is_over_reported(
+        self, aconn: AsyncConnection, proto: FakeProtocol
     ) -> None:
         proto.errors.append(lost_reply())
         with pytest.raises(AmbiguousCommitError):
-            await aconn.execute(sql)
+            await aconn.execute("PRAGMA integrity_check(10)")
 
     @pytest.mark.parametrize(
-        "sql", ["SELECT 1", "PRAGMA user_version", "WITH c\nAS (SELECT 1) SELECT * FROM c"]
+        "sql",
+        [
+            "SELECT 1",
+            "PRAGMA user_version",
+            "WITH c\nAS (SELECT 1) SELECT * FROM c",
+            "PRAGMA table_info(t)",
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA query_only = 1",
+        ],
     )
     async def test_on_a_read_is_a_plain_failure(
         self, aconn: AsyncConnection, proto: FakeProtocol, sql: str
